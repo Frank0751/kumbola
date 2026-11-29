@@ -17,9 +17,12 @@ async function main() {
   await client.connect()
   console.log('✅ Connected to Supabase Postgres')
 
-  const sql = readFileSync(join(process.cwd(), 'supabase', 'schema.sql'), 'utf8')
-  await client.query(sql)
-  console.log('✅ Schema executed')
+  // Order matters: tables, then the atomic money functions, then the safety rules.
+  for (const file of ['schema.sql', 'money-functions.sql', 'money-constraints.sql']) {
+    const sql = readFileSync(join(process.cwd(), 'supabase', file), 'utf8')
+    await client.query(sql)
+    console.log(`✅ ${file} executed`)
+  }
 
   const { rows } = await client.query(
     "select table_name from information_schema.tables where table_schema='public' order by table_name"
