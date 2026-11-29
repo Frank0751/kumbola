@@ -138,7 +138,8 @@ export async function POST(req: Request) {
         type: 'topup',
         amount_ghs: WELCOME_CREDIT,
         method: 'promo',
-        reference: `WELCOME-${Date.now().toString(36).toUpperCase()}`,
+        // Unique per account: transaction references must never repeat.
+        reference: `WELCOME-${userId}`,
         note: 'Welcome credit',
       })
     }

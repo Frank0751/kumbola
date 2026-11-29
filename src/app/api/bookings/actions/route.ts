@@ -4,6 +4,7 @@ import { verifyUser, json, fail, supabaseAdmin, simulatedSitePosition, haversine
 import { hydrateBookings } from '@/lib/booking-helpers'
 import { RECYCLABLES_BONUS_PER_KG } from '@/lib/constants'
 import type { Booking, DisposalSite } from '@/lib/types'
+import { moneyFail } from '@/lib/money'
 
 interface ActionBody {
   bookingId?: string
@@ -31,20 +32,10 @@ export async function POST(req: Request) {
     if (auth.profile.vetting_status !== 'approved') return fail('Your operator account is not approved to take jobs', 403)
     if (bkRow.status !== 'pending') return fail('This job was just taken by another operator', 409)
     if (!auth.profile.is_online) return fail('Go online to accept jobs', 409)
-    const activeRes = await admin
-      .from('bookings')
-      .select('id')
-      .eq('driver_id', auth.userId)
-      .in('status', ['assigned', 'collected'])
-      .limit(1)
-    if ((activeRes.data ?? []).length > 0) return fail('Finish your active job before accepting another', 409)
-
-    const { error } = await admin
-      .from('bookings')
-      .update({ driver_id: auth.userId, status: 'assigned', assigned_at: new Date().toISOString() })
-      .eq('id', body.bookingId)
-      .eq('status', 'pending')
-    if (error) return fail(error.message, 500)
+    // One database step (supabase/money-functions.sql): only one operator can win
+    // the job, and an operator can't hold two active jobs, even when taps race.
+    const { error } = await admin.rpc('kb_accept_job', { p_booking: body.bookingId, p_driver: auth.userId })
+    if (error) return moneyFail(error)
 
     await admin.from('notifications').insert({
       user_id: bkRow.customer_id,
@@ -63,11 +54,14 @@ export async function POST(req: Request) {
     if (bkRow.status !== 'assigned') return fail('This job is not awaiting collection', 409)
     if (!body.code || String(body.code).trim() !== String(bkRow.pickup_code)) return fail('Wrong pickup code, ask the customer to show the 4-digit code', 422)
 
-    const { error } = await admin
+    const { data: moved, error } = await admin
       .from('bookings')
       .update({ status: 'collected', collected_at: new Date().toISOString() })
       .eq('id', body.bookingId)
+      .eq('status', 'assigned')
+      .select('id')
     if (error) return fail(error.message, 500)
+    if (!moved?.length) return fail('This job is not awaiting collection', 409)
 
     await admin.from('notifications').insert({
       user_id: bkRow.customer_id,
@@ -100,82 +94,26 @@ export async function POST(req: Request) {
     const bonus = Number((recyclablesKg * RECYCLABLES_BONUS_PER_KG).toFixed(2))
     const payout = Number(bkRow.driver_payout_ghs) + bonus
 
-    const { data: verif, error: vErr } = await admin
-      .from('disposal_verifications')
-      .insert({
-        booking_id: body.bookingId,
-        driver_id: auth.userId,
-        site_id: site.id,
-        weight_kg: weightKg,
-        recyclables_kg: recyclablesKg,
-        lat: pos.lat,
-        lng: pos.lng,
-        distance_m: Number(distance.toFixed(1)),
-        within_geofence: within,
-        photo_url: `/images/verify/${site.id}.jpg`,
-        site_ticket: ticket,
-        status: 'approved',
-      })
-      .select('*')
-      .single()
-    if (vErr) return fail(vErr.message, 500)
-
-    const { error: bErr } = await admin
-      .from('bookings')
-      .update({ status: 'verified', verified_at: new Date().toISOString() })
-      .eq('id', body.bookingId)
-    if (bErr) return fail(bErr.message, 500)
-
-    type TxnRow = {
-      user_id: string
-      booking_id: string
-      type: 'payout' | 'commission' | 'bonus'
-      amount_ghs: number
-      method: string
-      network?: string
-      reference: string
-      note?: string
-    }
-    const txns: TxnRow[] = [
-      {
-        user_id: auth.userId,
-        booking_id: body.bookingId,
-        type: 'payout' as const,
-        amount_ghs: Number(bkRow.driver_payout_ghs),
-        method: 'momo',
-        network: 'MTN MoMo',
-        reference: `OUT-${Date.now().toString(36).toUpperCase()}`,
-        note: `Payout for ${bkRow.reference}`,
-      },
-      {
-        user_id: auth.userId,
-        booking_id: body.bookingId,
-        type: 'commission' as const,
-        amount_ghs: Number(bkRow.commission_ghs),
-        method: 'platform',
-        reference: `COM-${Date.now().toString(36).toUpperCase()}`,
-        note: `Platform commission for ${bkRow.reference}`,
-      },
-    ]
-    if (bonus > 0) {
-      txns.push({
-        user_id: auth.userId,
-        booking_id: body.bookingId,
-        type: 'bonus' as const,
-        amount_ghs: bonus,
-        method: 'platform',
-        reference: `BON-${Date.now().toString(36).toUpperCase()}`,
-        note: `${recyclablesKg} kg recyclables × GHS ${RECYCLABLES_BONUS_PER_KG.toFixed(2)}`,
-      })
-    }
-    await admin.from('transactions').insert(txns)
-    await admin
-      .from('profiles')
-      .update({
-        total_jobs: auth.profile.total_jobs + 1,
-        total_earnings: Number((auth.profile.total_earnings + payout).toFixed(2)),
-      })
-      .eq('id', auth.userId)
+    // One database step (supabase/money-functions.sql): mark the job verified, store
+    // the proof, record payout, commission and bonus, and add to the driver's totals.
+    // It can only succeed once per job, so a double tap can't pay the driver twice.
+    const { data: result, error: vErr } = await admin.rpc('kb_verify_disposal', {
+      p_booking: body.bookingId,
+      p_driver: auth.userId,
+      p_site: site.id,
+      p_weight_kg: weightKg,
+      p_recyclables_kg: recyclablesKg,
+      p_lat: pos.lat,
+      p_lng: pos.lng,
+      p_distance_m: Number(distance.toFixed(1)),
+      p_within: within,
+      p_photo_url: `/images/verify/${site.id}.jpg`,
+      p_ticket: ticket,
+      p_bonus: bonus,
+      p_bonus_note: `${recyclablesKg} kg recyclables × GHS ${RECYCLABLES_BONUS_PER_KG.toFixed(2)}`,
+    })
+    if (vErr || !result) return moneyFail(vErr)
+    const verif = (result as { verification: Record<string, unknown> }).verification
 
     await admin.from('notifications').insert([
       {
@@ -202,29 +140,14 @@ export async function POST(req: Request) {
     if (bkRow.customer_id !== auth.userId) return fail('This is not your booking', 403)
     if (!['pending', 'assigned'].includes(bkRow.status)) return fail('This booking can no longer be cancelled', 409)
 
-    const { error } = await admin
-      .from('bookings')
-      .update({ status: 'cancelled', cancelled_at: new Date().toISOString() })
-      .eq('id', body.bookingId)
-    if (error) return fail(error.message, 500)
-
-    if (bkRow.used_credit) {
-      await admin.from('profiles').update({ plan_credits: auth.profile.plan_credits + 1 }).eq('id', auth.userId)
-    } else if (Number(bkRow.amount_ghs) > 0) {
-      await admin
-        .from('profiles')
-        .update({ wallet_balance: Number((auth.profile.wallet_balance + Number(bkRow.amount_ghs)).toFixed(2)) })
-        .eq('id', auth.userId)
-      await admin.from('transactions').insert({
-        user_id: auth.userId,
-        booking_id: body.bookingId,
-        type: 'topup',
-        amount_ghs: Number(bkRow.amount_ghs),
-        method: 'refund',
-        reference: `REF-${Date.now().toString(36).toUpperCase()}`,
-        note: `Refund for cancelled booking ${bkRow.reference}`,
-      })
-    }
+    // One database step (supabase/money-functions.sql): cancel and refund the wallet
+    // or plan credit exactly once, even if the button is pressed twice.
+    const { error } = await admin.rpc('kb_cancel_booking', {
+      p_booking: body.bookingId,
+      p_actor: auth.userId,
+      p_as_admin: false,
+    })
+    if (error) return moneyFail(error)
     if (bkRow.driver_id) {
       await admin.from('notifications').insert({
         user_id: bkRow.driver_id,
