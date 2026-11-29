@@ -17,6 +17,7 @@ Paste and run `supabase/money-functions.sql` in the SQL Editor.
 - It's safe to run more than once.
 - Nothing uses the functions yet, so the live site is unaffected.
 - It ends by locking the functions so only the server can call them. Supabase otherwise lets anyone with the public key call database functions.
+- Supabase's API normally picks up new functions within seconds. If the site later reports "Could not find the function", run `notify pgrst, 'reload schema';` in the SQL Editor.
 
 ## 3. Deploy the code
 
