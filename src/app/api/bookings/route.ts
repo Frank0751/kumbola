@@ -6,6 +6,7 @@ import { hydrateBookings, toJobOffer, canBrowseJobs } from '@/lib/booking-helper
 import { getSettings } from '@/lib/app-settings'
 import { ONE_OFF_PRICES, WASTE_SIZES, PLAN_PICKUP_TARIFF, DRIVER_COMMISSION } from '@/lib/constants'
 import type { Booking, WasteSize } from '@/lib/types'
+import { moneyFail } from '@/lib/money'
 
 export async function GET(req: Request) {
   const auth = await verifyUser(req)
@@ -96,25 +97,16 @@ export async function POST(req: Request) {
     }
   }
 
-  // atomic-ish: deduct wallet first (guarding balance), then insert booking
-  if (amount > 0) {
-    const { data: updated, error: dedErr } = await admin
-      .from('profiles')
-      .update({ wallet_balance: auth.profile.wallet_balance - amount })
-      .eq('id', auth.userId)
-      .gte('wallet_balance', amount)
-      .select('wallet_balance')
-      .single()
-    if (dedErr || !updated) return fail('Insufficient wallet balance, top up first.', 402)
-  }
-
-  const { data: booking, error: bkErr } = await admin
-    .from('bookings')
-    .insert({
-      reference: `KB-${Date.now().toString(36).toUpperCase()}`,
-      customer_id: auth.userId,
-      booking_type: usePlan ? 'plan' : 'one_off',
-      plan_id: usePlan ? auth.profile.plan_id : null,
+  // One database step (supabase/money-functions.sql): re-check and take the wallet
+  // balance or plan credit, create the booking and record the payment. Two taps at
+  // once can't both spend the same money or credit.
+  const { data: created, error: bkErr } = await admin.rpc('kb_create_booking', {
+    p_customer: auth.userId,
+    p_use_plan: usePlan,
+    p_amount: amount,
+    p_payout: payout,
+    p_commission: commission,
+    p_booking: {
       waste_size: size,
       waste_kind: auth.profile.account_type === 'household' ? 'general' : auth.profile.account_type === 'business' ? 'business' : 'institutional',
       estimated_kg: sizeDef.estKg,
@@ -123,34 +115,11 @@ export async function POST(req: Request) {
       pickup_code: pickupCode(),
       preferred_time: ['now', 'today', 'tomorrow'].includes(body.preferredTime ?? '') ? body.preferredTime : 'now',
       notes: body.notes?.slice(0, 300) ?? null,
-      amount_ghs: amount,
-      driver_payout_ghs: payout,
-      commission_ghs: commission,
-      used_credit: usePlan,
-      status: 'pending',
-    })
-    .select('*')
-    .single()
-  if (bkErr || !booking) {
-    // rollback wallet deduction
-    if (amount > 0) await admin.from('profiles').update({ wallet_balance: auth.profile.wallet_balance }).eq('id', auth.userId)
-    return fail(bkErr?.message ?? 'Could not create booking', 500)
-  }
+    },
+  })
+  if (bkErr || !created) return moneyFail(bkErr, 'Could not create booking')
+  const booking = created as Booking
 
-  if (amount > 0) {
-    await admin.from('transactions').insert({
-      user_id: auth.userId,
-      booking_id: booking.id,
-      type: 'payment',
-      amount_ghs: amount,
-      method: 'momo',
-      network: 'MTN MoMo',
-      reference: `PAY-${Date.now().toString(36).toUpperCase()}`,
-    })
-  }
-  if (usePlan) {
-    await admin.from('profiles').update({ plan_credits: auth.profile.plan_credits - 1 }).eq('id', auth.userId)
-  }
   await admin.from('notifications').insert({
     user_id: auth.userId,
     title: 'Pickup requested',

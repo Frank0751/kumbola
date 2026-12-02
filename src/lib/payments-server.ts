@@ -92,49 +92,28 @@ export function paystackSignatureValid(rawBody: string, signature: string | null
 
 /**
  * Credit the wallet for a succeeded intent — idempotent.
- * The conditional UPDATE claims the intent atomically, so a webhook
- * racing the verify-poll can never double-credit.
+ * One database step (kb_credit_topup in supabase/money-functions.sql) claims the
+ * intent and adds the amount to the current balance together, so a webhook racing
+ * the browser's verify poll credits exactly once, and a booking or refund landing
+ * at the same moment is never overwritten.
  */
 export async function finalizeTopupIntent(
   admin: SupabaseClient,
   intent: PaymentIntentRow,
 ): Promise<{ ok: boolean; balance: number; alreadyDone: boolean; error?: string }> {
-  const claim = await admin
-    .from('payment_intents')
-    .update({ status: 'succeeded', completed_at: new Date().toISOString() })
-    .eq('id', intent.id)
-    .neq('status', 'succeeded')
-    .select('id')
-  if (!claim.data?.length) {
-    const { data: p } = await admin.from('profiles').select('wallet_balance').eq('id', intent.user_id).single()
-    return { ok: true, balance: Number(p?.wallet_balance ?? 0), alreadyDone: true }
+  const { data, error } = await admin.rpc('kb_credit_topup', { p_intent: intent.id })
+  if (error || !data) {
+    return { ok: false, balance: 0, alreadyDone: false, error: error?.message ?? 'Could not credit wallet' }
   }
+  const result = data as { credited: boolean; balance: number }
+  if (!result.credited) return { ok: true, balance: Number(result.balance), alreadyDone: true }
 
   const amount = Number(intent.amount_ghs)
-  const { data: prof } = await admin.from('profiles').select('wallet_balance').eq('id', intent.user_id).single()
-  const balance = Number((Number(prof?.wallet_balance ?? 0) + amount).toFixed(2))
-  const { error: balErr } = await admin
-    .from('profiles')
-    .update({ wallet_balance: balance })
-    .eq('id', intent.user_id)
-  if (balErr) return { ok: false, balance: 0, alreadyDone: false, error: balErr.message }
-
-  await admin.from('transactions').insert({
-    user_id: intent.user_id,
-    type: 'topup',
-    amount_ghs: amount,
-    method: intent.channel === 'card' ? 'card' : 'momo',
-    network: intent.network,
-    reference: intent.reference,
-    note: intent.simulated
-      ? `${intent.network ?? 'MoMo'} top-up (simulated for demo)`
-      : `Wallet top-up via Paystack${intent.network ? ` · ${intent.network}` : ''}`,
-  })
   await admin.from('notifications').insert({
     user_id: intent.user_id,
     title: 'Wallet topped up',
     body: `GHS ${amount.toFixed(2)} received${intent.network ? ` via ${intent.network}` : ''}. Reference ${intent.reference}.`,
     kind: 'success',
   })
-  return { ok: true, balance, alreadyDone: false }
+  return { ok: true, balance: Number(result.balance), alreadyDone: false }
 }

@@ -16,6 +16,7 @@
 import { verifyUser, json, fail, supabaseAdmin } from '@/lib/supabase-server'
 import { recordAudit, notifyUser } from '@/lib/admin-actions'
 import type { Profile } from '@/lib/types'
+import { moneyFail } from '@/lib/money'
 
 type Decision = 'approve' | 'reject' | 'suspend' | 'reinstate'
 
@@ -209,16 +210,27 @@ export async function POST(req: Request) {
       if (!booking) return fail('Booking not found', 404)
       if (['verified', 'cancelled'].includes(booking.status)) return fail(`Cannot cancel a booking in status "${booking.status}"`)
 
-      const { error } = await admin
-        .from('bookings')
-        .update({ status: 'cancelled', cancelled_at: new Date().toISOString() })
-        .eq('id', body.bookingId)
-      if (error) return fail(error.message, 500)
+      // One database step (supabase/money-functions.sql): cancel and refund the
+      // customer's wallet payment or plan credit exactly once. Admin cancels used to
+      // skip the refund entirely. A job cancelled after collection still refunds the
+      // customer; the driver is not paid.
+      const { error } = await admin.rpc('kb_cancel_booking', {
+        p_booking: body.bookingId,
+        p_actor: null,
+        p_as_admin: true,
+      })
+      if (error) return moneyFail(error)
 
       if (booking.driver_id) {
         await notifyUser(admin, booking.driver_id, `Job ${booking.reference} cancelled`, reason, 'warning')
       }
-      await notifyUser(admin, booking.customer_id, `Pickup ${booking.reference} cancelled`, `${reason}. Book again any time or contact support.`, 'warning')
+      await notifyUser(
+        admin,
+        booking.customer_id,
+        `Pickup ${booking.reference} cancelled`,
+        `${reason}. Any payment for it has been returned to your wallet or plan. Book again any time or contact support.`,
+        'warning'
+      )
       await recordAudit(admin, {
         ...actor,
         action: 'booking.cancel',
@@ -297,22 +309,15 @@ export async function POST(req: Request) {
         | null
       if (!target) return fail('Account not found', 404)
 
-      const newBalance = Math.max(0, Number(target.wallet_balance ?? 0) + amount)
-      if (amount < 0 && Number(target.wallet_balance ?? 0) + amount < 0) {
-        return fail(`Balance would go negative (currently GHS ${Number(target.wallet_balance ?? 0).toFixed(2)})`)
-      }
-
-      const { error: txnErr } = await admin.from('transactions').insert({
-        user_id: target.id,
-        type: 'adjustment',
-        amount_ghs: Math.abs(amount),
-        method: amount > 0 ? 'admin_credit' : 'admin_debit',
-        reference: `ADJ-${Date.now().toString(36).toUpperCase()}`,
-        note: reason,
+      // One database step (supabase/money-functions.sql): refuse to go below zero,
+      // add the amount to the current balance and write the ledger entry together.
+      const { data: adjusted, error: adjErr } = await admin.rpc('kb_adjust_wallet', {
+        p_user: target.id,
+        p_amount: amount,
+        p_reason: reason,
       })
-      if (txnErr) return fail(txnErr.message, 500)
-      const { error: profErr } = await admin.from('profiles').update({ wallet_balance: newBalance }).eq('id', target.id)
-      if (profErr) return fail(profErr.message, 500)
+      if (adjErr) return moneyFail(adjErr)
+      const newBalance = Number(adjusted)
 
       await notifyUser(
         admin,
