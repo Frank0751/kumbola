@@ -85,6 +85,10 @@ const create = (usePlan, amount, size) =>
 const balance = () => val(`select wallet_balance::float from public.profiles where id = $1`, [C])
 const credits = () => val(`select plan_credits from public.profiles where id = $1`, [C])
 
+// Demo data (supabase/seed.ts) already holds bookings numbered from KB-100001.
+await db.exec(`insert into public.bookings (reference, customer_id, municipality, address, pickup_code, status)
+  values ('KB-100001', '${C}', 'Suame', 'Seeded', '0000', 'cancelled')`)
+
 console.log('\n1. Booking paid from the wallet')
 const b1 = await create(false, 20)
 check('booking created with a DB reference', /^KB-\d+$/.test(b1.reference), b1.reference)
@@ -93,7 +97,7 @@ check('payment recorded once', (await val(`select count(*)::int from public.tran
 let e = await err('select public.kb_create_booking($1, false, 20, 17, 3, $2)', [C, booking()])
 check('second booking with only GHS 10 is refused', e?.includes('KB_INSUFFICIENT_FUNDS'), e)
 check('refused booking charged nothing', (await balance()) === 10)
-check('refused booking created nothing', (await val(`select count(*)::int from public.bookings`)) === 1)
+check('refused booking created nothing', (await val(`select count(*)::int from public.bookings where address <> 'Seeded'`)) === 1)
 e = await err('select public.kb_create_booking($1, false, 5, 4.25, 0.75, $2)', [C, booking('not_a_size')])
 check('failure after charging rolls the charge back', e !== null && (await balance()) === 10, e)
 
