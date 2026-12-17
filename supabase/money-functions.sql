@@ -16,9 +16,12 @@
 
 -- ---------- reference codes ----------
 -- Generated in the database so two requests in the same millisecond can't clash
--- (the old Date.now() codes could). Digits only, so they can't collide with the
--- older base-36 codes, which always contain letters.
-create sequence if not exists public.kb_ref_seq start with 100001;
+-- (the old Date.now() codes could). Numbering starts at 1000001: seed data and
+-- earlier rows use six-digit numbers (KB-100001, OUT-482913), so seven digits
+-- can never collide with them.
+create sequence if not exists public.kb_ref_seq start with 1000001;
+-- Move an existing sequence up too. Safe to run again: it never goes backwards.
+select setval('public.kb_ref_seq', greatest(1000000, (select last_value from public.kb_ref_seq)));
 
 create or replace function public.kb_ref(p_prefix text)
 returns text
